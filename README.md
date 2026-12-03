@@ -81,3 +81,12 @@ O bench ocupa as poltronas do evento 1: para rodar de novo, parem o `npm start` 
 vez.
 
 O que os números mostram: os 200 pedidos simultâneos (2 disputando cada uma das 100 poltronas do evento 1) terminaram em 371 ms (~539 pedidos/s), o que comprova que os pedidos rodaram de forma concorrente sem esperar um pelo outro — se fossem sequenciais, 100 cobranças de 80 ms levariam pelo menos 8.000 ms. Exatamente 100 pedidos foram recusados imediatamente com status `409` (a segunda tentativa de cada poltrona), 86 vendas foram concluídas com sucesso (`201`) e 14 falharam na operadora (`502`, próximo à taxa de falha de 10%). Ao final, o evento 1 ficou com exatamente 14 poltronas disponíveis, confirmando que todas as poltronas de pagamentos recusados foram devolvidas corretamente e nenhuma poltrona foi vendida duas vezes.
+
+## Execução com Docker & CI
+
+[![CI](https://github.com/JorgeBublitz/bilheteria-api/actions/workflows/ci.yml/badge.svg)](https://github.com/JorgeBublitz/bilheteria-api/actions/workflows/ci.yml)
+
+```bash
+docker build -t bilheteria-api .
+docker run -p 3000:3000 bilheteria-api
+```
