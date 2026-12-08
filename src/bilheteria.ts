@@ -24,6 +24,7 @@ function comTempoLimite<T>(promessa: Promise<T>, ms: number): Promise<T> {
 }
 
 export class Bilheteria {
+  readonly mode = "in-memory" as const;
   #eventos: Evento[];
   #pagar: Pagamento;
   #limitePagamentoMs: number;

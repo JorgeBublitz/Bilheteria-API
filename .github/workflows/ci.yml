@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  build-and-test:
+  unit-and-distributed-in-memory:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,3 +19,51 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:distributed
+
+  integration-postgres-redis-rabbitmq:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: bilheteria
+          POSTGRES_PASSWORD: bilheteria_ci
+          POSTGRES_DB: bilheteria
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bilheteria -d bilheteria"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      rabbitmq:
+        image: rabbitmq:3-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - name: Run real distributed integration tests
+        env:
+          DATABASE_URL: postgresql://bilheteria:bilheteria_ci@127.0.0.1:5432/bilheteria
+          REDIS_URL: redis://127.0.0.1:6379
+          RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672
+        run: npm run test:integration

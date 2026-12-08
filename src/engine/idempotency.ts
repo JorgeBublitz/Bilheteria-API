@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
 import { ErroDeNegocio } from "../dominio.ts";
+import { canonicalHash } from "./canonical_hash.ts";
+import type { IdempotencyBackend } from "./contracts.ts";
 
 export interface IdempotentRecord<T> {
   key: string;
@@ -16,25 +17,26 @@ export class IdempotencyConflictErro extends ErroDeNegocio {
 }
 
 /**
- * Store de Idempotência com deduplicação de requisições concorrentes em voo (in-flight)
- * e expiração por TTL. Evita cobranças e reservas duplicadas em retries de rede.
+ * Store de Idempotência em memória (usado em testes unitários e modo local sem Redis).
+ * Deduplica requisições concorrentes em voo (in-flight), usa hash JSON canônico SHA-256
+ * e aplica TTL com remoção de chaves expiradas.
  */
-export class IdempotencyStore {
+export class IdempotencyStore implements IdempotencyBackend {
   readonly #records = new Map<string, IdempotentRecord<unknown>>();
   readonly #inFlight = new Map<
     string,
     { payloadHash: string; promise: Promise<{ status: number; body: unknown }> }
   >();
   readonly #ttlMs: number;
+  readonly #maxRecords: number;
 
-  constructor(ttlMs = 10 * 60 * 1000) {
+  constructor(ttlMs = 10 * 60 * 1000, maxRecords = 10_000) {
     this.#ttlMs = ttlMs;
+    this.#maxRecords = maxRecords;
   }
 
   static hashPayload(payload: unknown): string {
-    return createHash("sha256")
-      .update(JSON.stringify(payload ?? null))
-      .digest("hex");
+    return canonicalHash(payload);
   }
 
   #purgeExpired(now = Date.now()): void {
@@ -42,6 +44,11 @@ export class IdempotencyStore {
       if (rec.expiresAt <= now) {
         this.#records.delete(key);
       }
+    }
+    while (this.#records.size > this.#maxRecords) {
+      const oldestKey = this.#records.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#records.delete(oldestKey);
     }
   }
 

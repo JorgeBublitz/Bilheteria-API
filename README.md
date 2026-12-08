@@ -35,7 +35,22 @@ A **Bilheteria-API** evoluiu de uma API de reserva concorrente para um **Distrib
 
 ---
 
-## Arquitetura Distribuída
+## Arquitetura e Modos de Execução
+
+O sistema implementa **adapters intercambiáveis** (`src/engine/contracts.ts`) para rodar em dois modos explícitos (reportados em `GET /health` via campo `mode`):
+
+1. **Modo Distribuído (`mode: "distributed"` — ativado automaticamente com `DATABASE_URL` + `REDIS_URL`):**
+   - **PostgreSQL 17 (`src/infra/postgres_store.ts`, `infra/init.sql`):** Persistência ACID de `eventos`, `reservas`, `reserva_ingressos` (com constraint `UNIQUE (evento_id, poltrona)` garantindo anti-overselling em nível de banco) e `outbox_events` gravado na **mesma transação da reserva**.
+   - **Redis 7 (`src/infra/redis_stores.ts`):** `SeatHold` distribuído via **script Lua atômico** (`SET ... PX` multi-poltrona + liberação validando ownership do `holdId`) e `IdempotencyStore` com lock distribuído `SET NX PX` + **Canonical JSON SHA-256** (insensível à ordem de chaves).
+   - **RabbitMQ 3 + Worker dedicado (`src/infra/rabbitmq_broker.ts`, `src/worker.ts`):** Worker independente fazendo polling na `outbox_events` com **`SELECT ... FOR UPDATE SKIP LOCKED`** (seguro para múltiplas réplicas concorrentes) e publicando na exchange `bilheteria.events` com Dead Letter Exchange/Queue (`bilheteria.reservas.dlq`).
+   - **Segurança & Observabilidade:** Validação de payloads com **Zod** (`src/schemas.ts`), autenticação opcional `x-ops-key` (`OPS_API_KEY`) em `/ops/*` e `/metrics`, logs estruturados JSON (`src/infra/logger.ts`) com `X-Request-Id` e métricas Prometheus.
+2. **Modo In-Memory (`mode: "in-memory"` — fallback local / testes unitários rápidos):**
+   - Utilizado quando `DATABASE_URL` não é definida, permitindo rodar a suíte unitária (`npm test` — 16/16) e a suíte in-memory (`npm run test:distributed` — 5/5) sem Docker.
+
+### Suítes de Testes (Executadas no GitHub Actions CI)
+- `npm test` — 16 testes de domínio, precificação e concorrência.
+- `npm run test:distributed` — 5 cenários de idempotência, holds, outbox/DLQ e observabilidade.
+- `npm run test:integration` — **7 cenários de integração real contra PostgreSQL 17, Redis 7 e RabbitMQ 3 no CI** (multi-réplica concorrente, persistência pós-restart, canonical JSON hash, Lua holds, `FOR UPDATE SKIP LOCKED` + entrega real no RabbitMQ e proteção `x-ops-key`).
 
 ```mermaid
 flowchart LR

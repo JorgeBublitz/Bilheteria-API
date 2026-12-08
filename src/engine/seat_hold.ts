@@ -5,6 +5,7 @@ import {
   PoltronaOcupadaErro,
 } from "../dominio.ts";
 import type { Pessoa } from "../tipos.ts";
+import type { SeatHoldBackend } from "./contracts.ts";
 
 export type HoldStatus = "ACTIVE" | "CONFIRMED" | "EXPIRED" | "RELEASED";
 
@@ -20,23 +21,34 @@ export interface SeatHold {
 }
 
 /**
- * Gerenciador de reservas temporárias (Hold) com TTL e expiração automática.
- * Espelha o padrão Redis SET NX PX para evitar overselling durante o checkout.
+ * Gerenciador de reservas temporárias (Hold) em memória (testes unitários / modo local).
+ * Em produção/Docker Compose, utilize RedisSeatHoldStore (SET NX PX + script Lua).
  */
-export class SeatHoldManager {
+export class SeatHoldManager implements SeatHoldBackend {
   readonly #holds = new Map<string, SeatHold>();
   readonly #seatLocks = new Map<string, string>(); // "eventoId::poltrona" -> holdId
   readonly #defaultTtlMs: number;
+  readonly #maxHistory: number;
 
-  constructor(defaultTtlMs = 5 * 60 * 1000) {
+  constructor(defaultTtlMs = 5 * 60 * 1000, maxHistory = 5_000) {
     this.#defaultTtlMs = defaultTtlMs;
+    this.#maxHistory = maxHistory;
   }
 
   #seatKey(eventoId: number, poltrona: number): string {
     return `${eventoId}::${poltrona}`;
   }
 
-  /** Expira holds vencidos e libera as poltronas automaticamente. */
+  #pruneTerminalHolds(): void {
+    if (this.#holds.size <= this.#maxHistory) return;
+    for (const [id, hold] of this.#holds.entries()) {
+      if (hold.status !== "ACTIVE") {
+        this.#holds.delete(id);
+        if (this.#holds.size <= this.#maxHistory) break;
+      }
+    }
+  }
+
   sweepExpired(now = Date.now()): number {
     let expiredCount = 0;
     for (const hold of this.#holds.values()) {
@@ -51,6 +63,7 @@ export class SeatHoldManager {
         expiredCount++;
       }
     }
+    this.#pruneTerminalHolds();
     return expiredCount;
   }
 
@@ -126,6 +139,7 @@ export class SeatHoldManager {
         this.#seatLocks.delete(key);
       }
     }
+    this.#pruneTerminalHolds();
   }
 
   releaseHold(holdId: string): SeatHold {
@@ -143,6 +157,7 @@ export class SeatHoldManager {
         }
       }
     }
+    this.#pruneTerminalHolds();
     return { ...hold };
   }
 
@@ -158,5 +173,9 @@ export class SeatHoldManager {
       if (h.status === "ACTIVE") count++;
     }
     return count;
+  }
+
+  getActiveCount(): number {
+    return this.activeCount;
   }
 }
