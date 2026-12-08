@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "tsx testes/executar.ts testes/projeto.ts src --legivel",
+    "test:distributed": "tsx testes/distribuido.ts",
     "start": "tsx src/main.ts",
     "bench": "tsx src/bench.ts",
     "typecheck": "tsc --noEmit"
