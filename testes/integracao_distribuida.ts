@@ -442,7 +442,32 @@ async function run(): Promise<void> {
       proc2.kill("SIGTERM");
     }
 
-    console.log("✔ Todos os 13 cenários P0+P1+P2 (incluindo 2 processos Node independentes, PENDING_PAYMENT/COMPENSATION_PENDING e gateway persistente) passaram!");
+    // 14. [P0] Concorrência no PostgresPaymentGateway: 20x charge concorrente + 10x refund concorrente na mesma paymentKey
+    let extChargeCalls = 0;
+    let extRefundCalls = 0;
+    const extProvider = {
+      async charge(_paymentKey: string, _amountCents: number) {
+        extChargeCalls++;
+        await new Promise((r) => setTimeout(r, 40));
+      },
+      async refund(_paymentKey: string) {
+        extRefundCalls++;
+        await new Promise((r) => setTimeout(r, 40));
+      },
+    };
+    const concurrentGw = new PostgresPaymentGateway(pool, extProvider);
+    await Promise.all(
+      Array.from({ length: 20 }, () => concurrentGw.charge("pay_concurrent_gw_key", 15000)),
+    );
+    assert.equal(extChargeCalls, 1, "Provedor externo deve ser cobrado EXATAMENTE 1 vez sob 20 chamadas concorrentes");
+
+    await Promise.all(
+      Array.from({ length: 10 }, () => concurrentGw.refund("pay_concurrent_gw_key")),
+    );
+    assert.equal(extRefundCalls, 1, "Provedor externo deve ser estornado EXATAMENTE 1 vez sob 10 chamadas concorrentes");
+    assert.equal(await concurrentGw.getStatus("pay_concurrent_gw_key"), "REFUNDED");
+
+    console.log("✔ Todos os 14 cenários P0+P1+P2 (incluindo concorrência 20x charge / 10x refund no gateway persistente e 2 processos Node independentes) passaram!");
   } finally {
     r1.server.close();
     r2.server.close();
