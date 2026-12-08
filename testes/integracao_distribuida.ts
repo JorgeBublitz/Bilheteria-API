@@ -249,7 +249,92 @@ async function run(): Promise<void> {
     assert.equal(duplicateRedelivery.executed, false);
     assert.equal(businessSideEffects, 1, "Inbox deve impedir efeito duplicado em redelivery");
 
-    console.log("✔ Todos os cenários da Matriz 5.1 (P0 + P1: 100x race, seat_claims, durable idempotency, lease reclaim, Publisher Confirm & Inbox) passaram!");
+    // 7. [Saga Timeout + Reconciliação] Gateway dá timeout mas aprova depois -> PAYMENT_UNKNOWN -> CONFIRMED sem 2ª cobrança
+    const gatewayStatuses = new Map<string, "APPROVED" | "DECLINED" | "PENDING" | "REFUNDED">();
+    let gwChargeCalls = 0;
+    let gwRefundCalls = 0;
+    const flakyGateway = {
+      async charge(paymentKey: string) {
+        gwChargeCalls++;
+        // Simula aprovação lenta que excede o timeout HTTP de 50ms
+        await new Promise((r) => setTimeout(r, 120));
+        gatewayStatuses.set(paymentKey, "APPROVED");
+      },
+      async getStatus(paymentKey: string) {
+        return gatewayStatuses.get(paymentKey) ?? "DECLINED";
+      },
+      async refund(paymentKey: string) {
+        gwRefundCalls++;
+        gatewayStatuses.set(paymentKey, "REFUNDED");
+      },
+    };
+    const sagaStore = new PostgresBilheteriaStore({
+      pool,
+      gateway: flakyGateway,
+      limitePagamentoMs: 50,
+      reservationTtlMs: 60_000,
+    });
+    await assert.rejects(
+      () =>
+        sagaStore.reservar({
+          eventoId: 1,
+          ingressos: [{ nome: "Timeout Buyer", idade: 27, estudante: false, pcd: false, poltrona: 30 }],
+        }),
+      /estado incerto/i,
+    );
+    // Aguarda gateway concluir em background e roda reconciliação
+    await new Promise((r) => setTimeout(r, 130));
+    const reconciled = await sagaStore.reconcileUnknownPayments();
+    assert.equal(reconciled.confirmed, 1, "Reconciliação deve confirmar reserva após aprovação tardia");
+    assert.equal(gwChargeCalls, 1, "Nenhuma segunda cobrança deve ocorrer na reconciliação");
+
+    // 8. [Saga Compensação / Refund] Reserva em PAYMENT_UNKNOWN já expirada mas cobrada -> refund() + REFUNDED + assento liberado
+    const expiredSagaStore = new PostgresBilheteriaStore({
+      pool,
+      gateway: flakyGateway,
+      limitePagamentoMs: 50,
+      reservationTtlMs: 80,
+    });
+    await assert.rejects(
+      () =>
+        expiredSagaStore.reservar({
+          eventoId: 1,
+          ingressos: [{ nome: "Expired Buyer", idade: 29, estudante: false, pcd: false, poltrona: 31 }],
+        }),
+      /estado incerto/i,
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    const compensated = await expiredSagaStore.reconcileUnknownPayments();
+    assert.equal(compensated.refunded, 1, "Reserva expirada e cobrada deve ser estornada (REFUNDED)");
+    assert.equal(gwRefundCalls, 1, "Gateway refund() deve ser acionado exatamente 1 vez");
+
+    // 9. [Idempotency Lease Reclaim] Registro preso em PROCESSING com lease expirado é recuperado com segurança
+    const idemLeaseStore = new PostgresIdempotencyStore(pool, {
+      scope: "lease-test",
+      leaseMs: 150,
+    });
+    await pool.query(
+      `INSERT INTO idempotency_records (scope, idempotency_key, payload_hash, status, locked_by, locked_until, expires_at)
+       VALUES ('lease-test', 'abandoned-key', $1, 'PROCESSING', 'dead-pod', NOW() - INTERVAL '1 second', NOW() + INTERVAL '10 minutes')`,
+      [(await import("../src/engine/canonical_hash.ts")).canonicalHash({ seat: 40 })],
+    );
+    const recoveredIdem = await idemLeaseStore.execute("abandoned-key", { seat: 40 }, async () => ({
+      status: 201,
+      body: { ok: true },
+    }));
+    assert.equal(recoveredIdem.status, 201);
+    assert.equal(recoveredIdem.replayed, false);
+
+    // 10. Histograma Prometheus de latência (buckets +Inf para p95/p99)
+    const metricsRes = await fetch(`${r1.baseUrl}/metrics`, {
+      headers: { Authorization: "Bearer secret-ops-key" },
+    });
+    assert.equal(metricsRes.status, 200);
+    const metricsText = await metricsRes.text();
+    assert.ok(metricsText.includes('bilheteria_http_request_duration_ms_bucket{le="50"}'));
+    assert.ok(metricsText.includes('bilheteria_http_request_duration_ms_bucket{le="+Inf"}'));
+
+    console.log("✔ Todos os 10 cenários P0+P1 (100x race, seat_claims, Saga reconcile/refund, idempotency lease, outbox lease, Publisher Confirm, Inbox e Histograma) passaram!");
   } finally {
     r1.server.close();
     r2.server.close();

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./assets/banner.svg" alt="Bilheteria-API Distributed Ticketing Engine Architecture" width="100%" />
+
 <h1>🎟️ Bilheteria-API — Distributed Ticketing Engine</h1>
 
 <p>

@@ -27,14 +27,20 @@ import type { SeatHold } from "../engine/seat_hold.ts";
 import type { Pagamento } from "../pagamento.ts";
 import { calcularTotal, montarIngressos } from "../preco.ts";
 import { direitoAMeia } from "../regras.ts";
-import type { Comprovante, EventoInfo, Pedido, Pessoa } from "../tipos.ts";
+import type { Comprovante, EventoInfo, Ingresso, Pedido, Pessoa } from "../tipos.ts";
+import {
+  adaptLegacyPagamento,
+  PagamentoIncertoErro,
+  PaymentTimeoutInternalError,
+  type IdempotentPaymentGateway,
+} from "./payment_gateway.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function comTempoLimite<T>(promessa: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limite = new Promise<never>((_, rejeitar) => {
-    timer = setTimeout(() => rejeitar(new Error("tempo esgotado")), ms);
+    timer = setTimeout(() => rejeitar(new PaymentTimeoutInternalError()), ms);
   });
   return Promise.race([promessa, limite]).finally(() => clearTimeout(timer));
 }
@@ -76,20 +82,26 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
   readonly writesOutboxAtomically = true;
   readonly enforcesSeatClaimsInDb = true;
   readonly #pool: Pool;
-  readonly #pagar: Pagamento;
+  readonly #gateway: IdempotentPaymentGateway;
   readonly #limitePagamentoMs: number;
   readonly #maxRetries: number;
+  readonly #reservationTtlMs: number;
 
   constructor(options: {
     pool: Pool;
-    pagar: Pagamento;
+    pagar?: Pagamento;
+    gateway?: IdempotentPaymentGateway;
     limitePagamentoMs: number;
     maxRetries?: number;
+    reservationTtlMs?: number;
   }) {
     this.#pool = options.pool;
-    this.#pagar = options.pagar;
+    this.#gateway =
+      options.gateway ??
+      adaptLegacyPagamento(options.pagar ?? (async () => Promise.resolve()));
     this.#limitePagamentoMs = options.limitePagamentoMs;
     this.#maxRetries = options.maxRetries ?? 3;
+    this.#reservationTtlMs = options.reservationTtlMs ?? 5 * 60 * 1000;
   }
 
   async listarEventos(): Promise<EventoInfo[]> {
@@ -168,11 +180,12 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
         [evento.id, poltronas],
       );
 
+      const expiresAt = new Date(Date.now() + this.#reservationTtlMs).toISOString();
       const resInsert = await claimClient.query<{ id: number }>(
-        `INSERT INTO reservas (evento_id, total, status, payment_key)
-         VALUES ($1, $2, 'PENDING_PAYMENT', $3)
+        `INSERT INTO reservas (evento_id, total, status, payment_key, pending_ingressos, expires_at)
+         VALUES ($1, $2, 'PENDING_PAYMENT', $3, $4::jsonb, $5)
          RETURNING id`,
-        [evento.id, total, paymentKey],
+        [evento.id, total, paymentKey, JSON.stringify(ingressos), expiresAt],
       );
       reservaId = resInsert.rows[0].id;
 
@@ -214,16 +227,29 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
       claimClient.release();
     }
 
-    // ETAPA 2 (Fora da transação SQL): apenas o vencedor reivindica o gateway de pagamento
+    // ETAPA 2 (Fora da transação SQL): apenas o vencedor chama o gateway com paymentKey estável
+    const amountCents = Math.round(total * 100);
     try {
-      await comTempoLimite(this.#pagar(total), this.#limitePagamentoMs);
-    } catch {
-      // Compensa liberando os assentos e marcando reserva FAILED
+      await comTempoLimite(
+        this.#gateway.charge(paymentKey, amountCents),
+        this.#limitePagamentoMs,
+      );
+    } catch (err) {
+      // Timeout HTTP NÃO significa falha do pagamento! Persiste PAYMENT_UNKNOWN e mantém assento retido para reconciliação.
+      if (err instanceof PaymentTimeoutInternalError) {
+        await this.#pool.query(
+          "UPDATE reservas SET status = 'PAYMENT_UNKNOWN', updated_at = NOW() WHERE id = $1",
+          [reservaId],
+        );
+        throw new PagamentoIncertoErro(reservaId, paymentKey);
+      }
+
+      // Recusa definitiva do gateway: compensa liberando os assentos e marcando PAYMENT_FAILED
       const compClient = await this.#pool.connect();
       try {
         await compClient.query("BEGIN");
         await compClient.query(
-          "UPDATE reservas SET status = 'FAILED', updated_at = NOW() WHERE id = $1",
+          "UPDATE reservas SET status = 'PAYMENT_FAILED', updated_at = NOW() WHERE id = $1",
           [reservaId],
         );
         await compClient.query(
@@ -234,10 +260,26 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
       } finally {
         compClient.release();
       }
-      throw new PagamentoErro("pagamento recusado ou tempo esgotado");
+      throw new PagamentoErro("pagamento recusado pela operadora");
     }
 
     // ETAPA 3 (Transação SQL ACID): confirma SOLD + ingressos + Outbox atomicamente
+    await this.#finalizeConfirmedReservation(reservaId, evento.id, total, paymentKey, ingressos);
+    return {
+      reservaId,
+      eventoId: evento.id,
+      ingressos,
+      total,
+    };
+  }
+
+  async #finalizeConfirmedReservation(
+    reservaId: number,
+    eventoId: number,
+    total: number,
+    paymentKey: string,
+    ingressos: Ingresso[],
+  ): Promise<void> {
     const confirmClient = await this.#pool.connect();
     try {
       await confirmClient.query("BEGIN");
@@ -257,8 +299,9 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
       for (const ing of ingressos) {
         await confirmClient.query(
           `INSERT INTO reserva_ingressos (reserva_id, evento_id, poltrona, nome, tipo, valor)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [reservaId, evento.id, ing.poltrona, ing.nome, ing.tipo, ing.valor],
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (evento_id, poltrona) DO NOTHING`,
+          [reservaId, eventoId, ing.poltrona, ing.nome, ing.tipo, ing.valor],
         );
       }
 
@@ -271,7 +314,7 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
           "RESERVA_CONFIRMADA",
           JSON.stringify({
             reservaId,
-            eventoId: evento.id,
+            eventoId,
             total,
             paymentKey,
             poltronas: ingressos.map((i) => i.poltrona),
@@ -281,19 +324,102 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
       );
 
       await confirmClient.query("COMMIT");
-
-      return {
-        reservaId,
-        eventoId: evento.id,
-        ingressos,
-        total,
-      };
     } catch (err) {
       await confirmClient.query("ROLLBACK");
       throw err;
     } finally {
       confirmClient.release();
     }
+  }
+
+  /**
+   * Job de reconciliação da Saga (Etapas 5 e 6):
+   * Consulta o gateway para reservas em PAYMENT_UNKNOWN (timeout) e converge o estado:
+   * - APPROVED e dentro do prazo -> CONFIRMED / SOLD + Outbox
+   * - APPROVED mas reserva expirada -> COMPENSATION_PENDING -> refund() idempotente -> REFUNDED + libera assentos
+   * - DECLINED -> PAYMENT_FAILED + libera assentos
+   */
+  async reconcileUnknownPayments(): Promise<{
+    confirmed: number;
+    refunded: number;
+    failed: number;
+  }> {
+    let confirmed = 0;
+    let refunded = 0;
+    let failed = 0;
+
+    const { rows } = await this.#pool.query<{
+      id: number;
+      evento_id: number;
+      total: string;
+      payment_key: string;
+      pending_ingressos: Ingresso[];
+      expired: boolean;
+    }>(`
+      SELECT id, evento_id, total, payment_key, pending_ingressos,
+             (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired
+      FROM reservas
+      WHERE status = 'PAYMENT_UNKNOWN'
+      ORDER BY created_at ASC
+      LIMIT 50
+    `);
+
+    for (const row of rows) {
+      const gwStatus = await this.#gateway.getStatus(row.payment_key);
+      if (gwStatus === "PENDING") continue;
+
+      if (gwStatus === "APPROVED" && !row.expired) {
+        await this.#finalizeConfirmedReservation(
+          row.id,
+          row.evento_id,
+          Number(row.total),
+          row.payment_key,
+          row.pending_ingressos ?? [],
+        );
+        confirmed++;
+      } else if (gwStatus === "APPROVED" && row.expired) {
+        await this.#pool.query(
+          "UPDATE reservas SET status = 'COMPENSATION_PENDING', updated_at = NOW() WHERE id = $1",
+          [row.id],
+        );
+        await this.#gateway.refund(row.payment_key);
+        const compClient = await this.#pool.connect();
+        try {
+          await compClient.query("BEGIN");
+          await compClient.query(
+            "UPDATE reservas SET status = 'REFUNDED', updated_at = NOW() WHERE id = $1",
+            [row.id],
+          );
+          await compClient.query(
+            "DELETE FROM seat_claims WHERE reserva_id = $1 AND status = 'PENDING_PAYMENT'",
+            [row.id],
+          );
+          await compClient.query("COMMIT");
+        } finally {
+          compClient.release();
+        }
+        refunded++;
+      } else {
+        const failClient = await this.#pool.connect();
+        try {
+          await failClient.query("BEGIN");
+          await failClient.query(
+            "UPDATE reservas SET status = 'PAYMENT_FAILED', updated_at = NOW() WHERE id = $1",
+            [row.id],
+          );
+          await failClient.query(
+            "DELETE FROM seat_claims WHERE reserva_id = $1 AND status = 'PENDING_PAYMENT'",
+            [row.id],
+          );
+          await failClient.query("COMMIT");
+        } finally {
+          failClient.release();
+        }
+        failed++;
+      }
+    }
+
+    return { confirmed, refunded, failed };
   }
 }
 
@@ -439,14 +565,16 @@ export class PostgresIdempotencyStore implements IdempotencyBackend {
   readonly #pool: Pool;
   readonly #scope: string;
   readonly #ttlMs: number;
+  readonly #leaseMs: number;
 
   constructor(
     pool: Pool,
-    options?: { scope?: string; ttlMs?: number },
+    options?: { scope?: string; ttlMs?: number; leaseMs?: number },
   ) {
     this.#pool = pool;
     this.#scope = options?.scope ?? "reservas";
     this.#ttlMs = options?.ttlMs ?? 10 * 60 * 1000;
+    this.#leaseMs = options?.leaseMs ?? 30_000;
   }
 
   async execute<T>(
@@ -456,17 +584,18 @@ export class PostgresIdempotencyStore implements IdempotencyBackend {
   ): Promise<{ status: number; body: T; replayed: boolean }> {
     const payloadHash = canonicalHash(payload);
     const expiresAt = new Date(Date.now() + this.#ttlMs).toISOString();
+    const owner = `idem_${randomUUID()}`;
+    const lockedUntil = new Date(Date.now() + this.#leaseMs).toISOString();
 
-    // Tenta reivindicar a chave atomicamente no PostgreSQL
     const insertRes = await this.#pool.query(
-      `INSERT INTO idempotency_records (scope, idempotency_key, payload_hash, status, expires_at)
-       VALUES ($1, $2, $3, 'PROCESSING', $4)
+      `INSERT INTO idempotency_records
+         (scope, idempotency_key, payload_hash, status, locked_by, locked_until, expires_at)
+       VALUES ($1, $2, $3, 'PROCESSING', $4, $5, $6)
        ON CONFLICT (scope, idempotency_key) DO NOTHING`,
-      [this.#scope, key, payloadHash, expiresAt],
+      [this.#scope, key, payloadHash, owner, lockedUntil, expiresAt],
     );
 
     if (insertRes.rowCount === 0) {
-      // Já existe registro — verifica se concluiu ou aguarda processamento concorrente
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         const { rows } = await this.#pool.query<{
@@ -474,8 +603,10 @@ export class PostgresIdempotencyStore implements IdempotencyBackend {
           status: string;
           response_status: number | null;
           response_body: unknown;
+          lease_expired: boolean;
         }>(
-          `SELECT payload_hash, status, response_status, response_body
+          `SELECT payload_hash, status, response_status, response_body,
+                  (locked_until IS NOT NULL AND locked_until <= NOW()) AS lease_expired
            FROM idempotency_records
            WHERE scope = $1 AND idempotency_key = $2`,
           [this.#scope, key],
@@ -494,18 +625,38 @@ export class PostgresIdempotencyStore implements IdempotencyBackend {
           };
         }
         if (rec.status === "FAILED") {
-          // Permite retry limpando o registro falho
           await this.#pool.query(
             "DELETE FROM idempotency_records WHERE scope = $1 AND idempotency_key = $2 AND status = 'FAILED'",
             [this.#scope, key],
           );
           return this.execute(key, payload, operation);
         }
+        // Recuperação segura de PROCESSING abandonado após crash quando o lease expira
+        if (rec.status === "PROCESSING" && rec.lease_expired) {
+          const reclaimed = await this.#pool.query(
+            `UPDATE idempotency_records
+             SET locked_by = $3, locked_until = $4, updated_at = NOW()
+             WHERE scope = $1 AND idempotency_key = $2
+               AND status = 'PROCESSING' AND locked_until <= NOW()`,
+            [this.#scope, key, owner, new Date(Date.now() + this.#leaseMs).toISOString()],
+          );
+          if ((reclaimed.rowCount ?? 0) > 0) {
+            return this.#runAndCommit(key, owner, operation);
+          }
+        }
         await new Promise((r) => setTimeout(r, 25));
       }
       throw new PoltronaOcupadaErro("requisição idempotente ainda em processamento");
     }
 
+    return this.#runAndCommit(key, owner, operation);
+  }
+
+  async #runAndCommit<T>(
+    key: string,
+    owner: string,
+    operation: () => Promise<{ status: number; body: T }>,
+  ): Promise<{ status: number; body: T; replayed: boolean }> {
     try {
       const result = await operation();
       await this.#pool.query(
@@ -513,17 +664,19 @@ export class PostgresIdempotencyStore implements IdempotencyBackend {
          SET status = 'COMPLETED',
              response_status = $3,
              response_body = $4::jsonb,
+             locked_by = NULL,
+             locked_until = NULL,
              updated_at = NOW()
-         WHERE scope = $1 AND idempotency_key = $2`,
-        [this.#scope, key, result.status, JSON.stringify(result.body)],
+         WHERE scope = $1 AND idempotency_key = $2 AND locked_by = $5`,
+        [this.#scope, key, result.status, JSON.stringify(result.body), owner],
       );
       return { ...result, replayed: false };
     } catch (err) {
       await this.#pool.query(
         `UPDATE idempotency_records
-         SET status = 'FAILED', updated_at = NOW()
-         WHERE scope = $1 AND idempotency_key = $2`,
-        [this.#scope, key],
+         SET status = 'FAILED', locked_by = NULL, locked_until = NULL, updated_at = NOW()
+         WHERE scope = $1 AND idempotency_key = $2 AND locked_by = $3`,
+        [this.#scope, key, owner],
       );
       throw err;
     }

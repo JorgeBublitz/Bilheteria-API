@@ -10,14 +10,22 @@ CREATE TABLE IF NOT EXISTS reservas (
   evento_id INTEGER NOT NULL REFERENCES eventos(id),
   total NUMERIC(10, 2) NOT NULL CHECK (total >= 0),
   status TEXT NOT NULL DEFAULT 'PENDING_PAYMENT'
-    CHECK (status IN ('PENDING_PAYMENT', 'CONFIRMED', 'FAILED')),
+    CHECK (status IN (
+      'PENDING_PAYMENT',
+      'PAYMENT_UNKNOWN',
+      'CONFIRMED',
+      'PAYMENT_FAILED',
+      'COMPENSATION_PENDING',
+      'REFUNDED'
+    )),
   payment_key TEXT UNIQUE,
+  pending_ingressos JSONB,
+  expires_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- Fonte única de verdade do inventário de assentos (P0.1 & P0.2):
--- Decide atomicamente qualquer corrida entre compra x compra, hold x hold e compra x hold.
 CREATE TABLE IF NOT EXISTS seat_claims (
   evento_id INTEGER NOT NULL REFERENCES eventos(id),
   poltrona INTEGER NOT NULL CHECK (poltrona > 0),
@@ -45,12 +53,14 @@ CREATE TABLE IF NOT EXISTS reserva_ingressos (
   UNIQUE (evento_id, poltrona)
 );
 
--- Persistência durável de idempotência no PostgreSQL (P0.3)
+-- Persistência durável de idempotência com lease para recuperar PROCESSING abandonado
 CREATE TABLE IF NOT EXISTS idempotency_records (
   scope TEXT NOT NULL,
   idempotency_key TEXT NOT NULL,
   payload_hash TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('PROCESSING', 'COMPLETED', 'FAILED')),
+  locked_by TEXT,
+  locked_until TIMESTAMPTZ,
   response_status INTEGER,
   response_body JSONB,
   expires_at TIMESTAMPTZ NOT NULL,
@@ -59,7 +69,7 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
   PRIMARY KEY (scope, idempotency_key)
 );
 
--- Transactional Outbox com lease (locked_by / locked_until) para reclaim após crash (P1.4)
+-- Transactional Outbox com lease (locked_by / locked_until) para reclaim após crash
 CREATE TABLE IF NOT EXISTS outbox_events (
   id TEXT PRIMARY KEY,
   type TEXT NOT NULL,
@@ -80,7 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_outbox_claimable
   ON outbox_events (status, next_attempt_at, locked_until, created_at)
   WHERE status IN ('PENDING', 'PROCESSING');
 
--- Inbox idempotente para consumidores at-least-once (P1.5)
+-- Inbox idempotente para consumidores at-least-once
 CREATE TABLE IF NOT EXISTS inbox_events (
   event_id TEXT PRIMARY KEY,
   consumer TEXT NOT NULL,

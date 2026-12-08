@@ -1,9 +1,12 @@
+const LATENCY_BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000] as const;
+
 /**
  * Registro de métricas compatível com Prometheus Text Exposition Format (0.0.4).
- * Zero dependências nativas, determinístico e pronto para scrape pelo Prometheus/Grafana.
+ * Inclui histogramas de latência HTTP (buckets para p95/p99), contadores de domínio e gauges.
  */
 export class MetricsRegistry {
   readonly #httpRequests = new Map<string, number>();
+  readonly #bucketCounts = new Array<number>(LATENCY_BUCKETS_MS.length).fill(0);
   #httpDurationSumMs = 0;
   #httpDurationCount = 0;
   #reservationsConfirmed = 0;
@@ -15,6 +18,11 @@ export class MetricsRegistry {
     this.#httpRequests.set(key, (this.#httpRequests.get(key) ?? 0) + 1);
     this.#httpDurationSumMs += durationMs;
     this.#httpDurationCount++;
+    for (let i = 0; i < LATENCY_BUCKETS_MS.length; i++) {
+      if (durationMs <= LATENCY_BUCKETS_MS[i]) {
+        this.#bucketCounts[i]++;
+      }
+    }
   }
 
   incReservationConfirmed(): void {
@@ -48,11 +56,17 @@ export class MetricsRegistry {
     }
 
     lines.push(
-      "# HELP bilheteria_http_request_duration_ms_sum Soma das durações HTTP em ms",
-      "# TYPE bilheteria_http_request_duration_ms_sum counter",
+      "# HELP bilheteria_http_request_duration_ms Histograma de latência HTTP em ms (para p95/p99)",
+      "# TYPE bilheteria_http_request_duration_ms histogram",
+    );
+    for (let i = 0; i < LATENCY_BUCKETS_MS.length; i++) {
+      lines.push(
+        `bilheteria_http_request_duration_ms_bucket{le="${LATENCY_BUCKETS_MS[i]}"} ${this.#bucketCounts[i]}`,
+      );
+    }
+    lines.push(
+      `bilheteria_http_request_duration_ms_bucket{le="+Inf"} ${this.#httpDurationCount}`,
       `bilheteria_http_request_duration_ms_sum ${this.#httpDurationSumMs.toFixed(2)}`,
-      "# HELP bilheteria_http_request_duration_ms_count Contagem de requisições medidas",
-      "# TYPE bilheteria_http_request_duration_ms_count counter",
       `bilheteria_http_request_duration_ms_count ${this.#httpDurationCount}`,
       "# HELP bilheteria_reservations_confirmed_total Total de reservas confirmadas",
       "# TYPE bilheteria_reservations_confirmed_total counter",
