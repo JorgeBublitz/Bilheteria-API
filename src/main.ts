@@ -5,18 +5,18 @@ import { Evento } from "./dominio.ts";
 import { logger } from "./infra/logger.ts";
 import {
   PostgresBilheteriaStore,
+  PostgresIdempotencyStore,
   PostgresOutboxStore,
+  PostgresSeatHoldStore,
   runPostgresMigrations,
 } from "./infra/postgres_store.ts";
 import { RabbitMQBroker } from "./infra/rabbitmq_broker.ts";
-import { RedisIdempotencyStore, RedisSeatHoldStore } from "./infra/redis_stores.ts";
+import { RedisIdempotencyStore } from "./infra/redis_stores.ts";
 import { criarPagamentoFalso } from "./pagamento.ts";
 import { criarServidor } from "./servidor.ts";
 
 const PORT = Number(process.env.PORT ?? 3000);
-const DATABASE_URL = process.env.DATABASE_URL;
-const REDIS_URL = process.env.REDIS_URL;
-const RABBITMQ_URL = process.env.RABBITMQ_URL;
+const APP_MODE = process.env.APP_MODE ?? (process.env.DATABASE_URL ? "distributed" : "in-memory");
 
 const EVENTOS_SEED = [
   { id: 1, nome: "Show de Rock", preco: 100, capacidade: 100 },
@@ -30,10 +30,25 @@ const pagar = criarPagamentoFalso({
 });
 
 async function bootstrap(): Promise<void> {
-  if (DATABASE_URL && REDIS_URL) {
+  if (APP_MODE === "distributed") {
+    const DATABASE_URL = process.env.DATABASE_URL;
+    const REDIS_URL = process.env.REDIS_URL;
+    const RABBITMQ_URL = process.env.RABBITMQ_URL;
+
+    // Fail-fast explícito (P1.6): nunca faz fallback silencioso para in-memory
+    if (!DATABASE_URL || !REDIS_URL || !RABBITMQ_URL) {
+      logger.error(
+        "APP_MODE=distributed exige DATABASE_URL, REDIS_URL e RABBITMQ_URL definidas",
+      );
+      process.exit(1);
+    }
+
     const pool = new Pool({ connectionString: DATABASE_URL });
     const redis = new Redis(REDIS_URL);
+    const broker = new RabbitMQBroker(RABBITMQ_URL);
+
     await runPostgresMigrations(pool, EVENTOS_SEED);
+    await broker.connect();
 
     const bilheteria = new PostgresBilheteriaStore({
       pool,
@@ -41,37 +56,34 @@ async function bootstrap(): Promise<void> {
       limitePagamentoMs: 500,
     });
     const outboxStore = new PostgresOutboxStore(pool);
-    const seatHoldStore = new RedisSeatHoldStore(redis);
-    const idempotencyStore = new RedisIdempotencyStore(redis);
-
-    let broker: RabbitMQBroker | null = null;
-    if (RABBITMQ_URL) {
-      broker = new RabbitMQBroker(RABBITMQ_URL);
-      await broker.connect();
-    }
+    // PostgreSQL (`seat_claims`) como fonte única de verdade do inventário (P0.2)
+    const seatHoldStore = new PostgresSeatHoldStore(pool);
+    // Redis com owner token + fallback durável em PostgreSQL (`idempotency_records`) (P0.3)
+    const durableIdem = new PostgresIdempotencyStore(pool);
+    const idempotencyStore = new RedisIdempotencyStore(redis, {
+      durableFallback: durableIdem,
+    });
 
     const app = criarServidor(bilheteria, {
       idempotencyStore,
       seatHoldStore,
       outboxStore,
-      // Quando há worker separado, autoProcessOutbox pode ser desativado via env
-      autoProcessOutbox: process.env.AUTO_PROCESS_OUTBOX !== "false",
-      outboxHandler: broker
-        ? async (event) => broker!.publish(event)
-        : undefined,
+      autoProcessOutbox: false, // Processamento delegado ao worker dedicado (src/worker.ts)
+      outboxHandler: async (event) => broker.publish(event),
+      readinessCheck: async () => {
+        await pool.query("SELECT 1");
+        await redis.ping();
+      },
     });
 
     const server = app.listen(PORT, () => {
-      logger.info("Bilheteria API iniciada em modo distribuído (PostgreSQL + Redis + RabbitMQ)", {
-        port: PORT,
-        rabbitmqConnected: Boolean(broker),
-      });
+      logger.info("Bilheteria API iniciada em APP_MODE=distributed", { port: PORT });
     });
 
     const shutdown = async (signal: string) => {
-      logger.info("Encerrando API", { signal });
-      server.close();
-      await broker?.close();
+      logger.info("Drenando conexões da API", { signal });
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await broker.close();
       await redis.quit();
       await pool.end();
       process.exit(0);
@@ -81,7 +93,11 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
-  // Modo local explícito (sem Postgres/Redis configurados)
+  if (APP_MODE !== "in-memory") {
+    logger.error("APP_MODE inválido (use 'distributed' ou 'in-memory')", { APP_MODE });
+    process.exit(1);
+  }
+
   const eventos = EVENTOS_SEED.map(
     (e) => new Evento(e.id, e.nome, e.preco, e.capacidade),
   );
@@ -92,14 +108,14 @@ async function bootstrap(): Promise<void> {
   });
 
   criarServidor(bilheteria).listen(PORT, () => {
-    logger.warn("Bilheteria API iniciada em modo IN-MEMORY (defina DATABASE_URL e REDIS_URL para modo distribuído)", {
+    logger.warn("Bilheteria API iniciada explicitamente em APP_MODE=in-memory (dev/test)", {
       port: PORT,
     });
   });
 }
 
 bootstrap().catch((err) => {
-  logger.error("Falha ao iniciar Bilheteria API", {
+  logger.error("Falha fatal no bootstrap da Bilheteria API", {
     error: err instanceof Error ? err.message : String(err),
   });
   process.exit(1);

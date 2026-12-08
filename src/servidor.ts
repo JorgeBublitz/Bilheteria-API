@@ -1,6 +1,6 @@
 // Camada HTTP com Express 5: rotas de bilheteria, holds com TTL, idempotência,
 // Transactional Outbox + DLQ, validação Zod, tracing (X-Request-Id) e métricas Prometheus.
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import { ZodError } from "zod";
@@ -24,6 +24,15 @@ import { logger } from "./infra/logger.ts";
 import { createHoldSchema, pedidoSchema } from "./schemas.ts";
 import type { Pedido } from "./tipos.ts";
 
+const SAFE_HEADER_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 export interface OpcoesServidor {
   holdTtlMs?: number;
   idempotencyTtlMs?: number;
@@ -33,6 +42,7 @@ export interface OpcoesServidor {
   seatHoldStore?: SeatHoldBackend;
   outboxStore?: OutboxBackend;
   opsApiKey?: string;
+  readinessCheck?: () => Promise<void>;
 }
 
 export function criarServidor(
@@ -49,31 +59,35 @@ export function criarServidor(
     opcoes.seatHoldStore ?? new SeatHoldManager(opcoes.holdTtlMs ?? 5 * 60 * 1000);
   const outbox: OutboxBackend = opcoes.outboxStore ?? new TransactionalOutbox();
   const metrics = new MetricsRegistry();
-  const autoProcess = opcoes.autoProcessOutbox ?? true;
+  const autoProcess = opcoes.autoProcessOutbox ?? bilheteria.mode === "in-memory";
   const opsApiKey = opcoes.opsApiKey ?? process.env.OPS_API_KEY;
   let currentHandler: OutboxHandler =
     opcoes.outboxHandler ?? (async () => Promise.resolve());
 
-  // Middleware de autenticação opcional para endpoints operacionais (/ops/*, /metrics)
   const requireOpsAuth = (req: Request, res: Response, next: NextFunction) => {
     if (!opsApiKey) {
       next();
       return;
     }
-    const provided = (req.headers["x-ops-key"] as string | undefined)?.trim();
-    if (provided !== opsApiKey) {
+    const headerKey = (req.headers["x-ops-key"] as string | undefined)?.trim();
+    const bearer = (req.headers.authorization ?? "").startsWith("Bearer ")
+      ? req.headers.authorization!.slice(7).trim()
+      : undefined;
+    const provided = headerKey || bearer || "";
+    if (!provided || !safeEqual(provided, opsApiKey)) {
       res.status(401).json({ mensagem: "credencial operacional inválida (x-ops-key)" });
       return;
     }
     next();
   };
 
-  // Headers de segurança, Request Tracing (X-Request-Id), logs estruturados e telemetria Prometheus
+  // Headers de segurança, Request Tracing validado (X-Request-Id), logs JSON e Prometheus
   app.use((req: Request, res: Response, next: NextFunction) => {
     const start = performance.now();
+    const rawReqId = (req.headers["x-request-id"] as string | undefined)?.trim();
     const requestId =
-      (req.headers["x-request-id"] as string | undefined)?.trim() ||
-      randomUUID();
+      rawReqId && SAFE_HEADER_ID.test(rawReqId) ? rawReqId : randomUUID();
+
     res.setHeader("X-Request-Id", requestId);
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "DENY");
@@ -81,7 +95,8 @@ export function criarServidor(
 
     res.on("finish", () => {
       const durationMs = performance.now() - start;
-      const route = req.route?.path ? String(req.route.path) : req.path;
+      // Evita cardinalidade ilimitada no Prometheus usando template de rota ou "unmatched"
+      const route = req.route?.path ? String(req.route.path) : "unmatched";
       metrics.recordHttp(req.method, route, res.statusCode, durationMs);
       logger.info("http_request", {
         requestId,
@@ -92,6 +107,32 @@ export function criarServidor(
       });
     });
     next();
+  });
+
+  // Liveness puro (sem I/O externo)
+  app.get("/health/live", (_req, res) => {
+    res.json({
+      status: "ok",
+      mode: bilheteria.mode,
+      uptimeSec: Math.round(process.uptime()),
+    });
+  });
+
+  // Readiness real (valida conectividade das dependências)
+  app.get("/health/ready", async (_req, res) => {
+    try {
+      if (opcoes.readinessCheck) {
+        await opcoes.readinessCheck();
+      } else {
+        await bilheteria.listarEventos();
+      }
+      res.json({ status: "ready", mode: bilheteria.mode });
+    } catch (err) {
+      logger.error("readiness_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      res.status(503).json({ status: "not_ready", mode: bilheteria.mode });
+    }
   });
 
   app.get("/health", async (_req, res) => {
@@ -133,9 +174,9 @@ export function criarServidor(
 
   const executarReservaComOutbox = async (
     pedido: Pedido,
-    ignorarHold = false,
+    holdId?: string,
   ) => {
-    if (!ignorarHold && pedido && Array.isArray(pedido.ingressos)) {
+    if (!holdId && !bilheteria.enforcesSeatClaimsInDb && pedido && Array.isArray(pedido.ingressos)) {
       for (const item of pedido.ingressos) {
         if (await holds.isSeatHeld(pedido.eventoId, item.poltrona)) {
           throw new PoltronaOcupadaErro(
@@ -145,7 +186,7 @@ export function criarServidor(
       }
     }
     try {
-      const comprovante = await bilheteria.reservar(pedido);
+      const comprovante = await bilheteria.reservar(pedido, holdId ? { holdId } : undefined);
       metrics.incReservationConfirmed();
       if (!bilheteria.writesOutboxAtomically) {
         await outbox.enqueue("RESERVA_CONFIRMADA", {
@@ -175,15 +216,19 @@ export function criarServidor(
       throw new DadosInvalidosErro(parsed.error.issues[0]?.message ?? "pedido inválido");
     }
     const pedido = parsed.data;
-    const idemKey = (req.headers["idempotency-key"] as string | undefined)?.trim();
+    const rawIdemKey = (req.headers["idempotency-key"] as string | undefined)?.trim();
 
-    if (!idemKey) {
+    if (rawIdemKey && !SAFE_HEADER_ID.test(rawIdemKey)) {
+      throw new DadosInvalidosErro("Idempotency-Key inválida (máx. 128 chars alfanuméricos)");
+    }
+
+    if (!rawIdemKey) {
       const comprovante = await executarReservaComOutbox(pedido);
       res.status(201).json(comprovante);
       return;
     }
 
-    const result = await idempotency.execute(idemKey, pedido, async () => {
+    const result = await idempotency.execute(rawIdemKey, pedido, async () => {
       const comprovante = await executarReservaComOutbox(pedido);
       return { status: 201, body: comprovante };
     });
@@ -212,15 +257,17 @@ export function criarServidor(
 
   app.post("/holds/:holdId/confirm", async (req, res) => {
     const holdId = String(req.params.holdId);
-    const idemKey =
-      (req.headers["idempotency-key"] as string | undefined)?.trim() ||
-      `confirm::${holdId}`;
+    const rawIdemKey = (req.headers["idempotency-key"] as string | undefined)?.trim();
+    if (rawIdemKey && !SAFE_HEADER_ID.test(rawIdemKey)) {
+      throw new DadosInvalidosErro("Idempotency-Key inválida");
+    }
+    const idemKey = rawIdemKey || `confirm::${holdId}`;
 
     const result = await idempotency.execute(idemKey, { holdId }, async () => {
       const hold = await holds.getActiveHold(holdId);
       const comprovante = await executarReservaComOutbox(
         { eventoId: hold.eventoId, ingressos: hold.ingressos },
-        true,
+        holdId,
       );
       await holds.markConfirmed(holdId);
       return { status: 201, body: { ...comprovante, holdId } };
@@ -257,7 +304,6 @@ export function criarServidor(
     res.json({ requeued: eventId, ...summary });
   });
 
-  // Permite testes e workers injetarem/substituírem o handler do Outbox
   app.locals.engine = {
     holds,
     outbox,
@@ -268,7 +314,6 @@ export function criarServidor(
     },
   };
 
-  // Tratador centralizado de erros do Express 5
   app.use((erro: Error, _req: Request, res: Response, _next: NextFunction) => {
     if (erro instanceof ErroDeNegocio) {
       res.status(erro.status).json({ mensagem: erro.message });

@@ -11,11 +11,6 @@ import { IdempotencyConflictErro } from "../engine/idempotency.ts";
 import type { SeatHold } from "../engine/seat_hold.ts";
 import type { Pessoa } from "../tipos.ts";
 
-/**
- * Script Lua atômico: verifica todas as poltronas solicitadas; se qualquer uma já estiver
- * travada, retorna o índice da poltrona em conflito sem gravar nada. Caso livres, aplica
- * SET PX para todas as poltronas + metadado do hold em uma única operação atômica no Redis.
- */
 const ACQUIRE_SEATS_LUA = `
 local holdId = ARGV[1]
 local ttlMs = tonumber(ARGV[2])
@@ -36,9 +31,6 @@ redis.call("SET", metaKey, metaJson, "PX", ttlMs)
 return {1, holdId}
 `;
 
-/**
- * Script Lua atômico: remove locks de poltrona apenas se pertencerem ao holdId informado.
- */
 const RELEASE_SEATS_LUA = `
 local holdId = ARGV[1]
 local released = 0
@@ -49,6 +41,17 @@ for i = 1, #KEYS do
   end
 end
 return released
+`;
+
+/**
+ * Script Lua atômico para liberar lock de idempotência APENAS se o valor armazenado
+ * corresponder ao ownerToken único desta aquisição (P0.3).
+ */
+const RELEASE_IDEM_LOCK_LUA = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
 `;
 
 export class RedisSeatHoldStore implements SeatHoldBackend {
@@ -179,22 +182,27 @@ interface StoredIdempotentResponse {
 }
 
 /**
- * Store de Idempotência distribuído em Redis:
- * - Compartilhado entre todas as réplicas da API
- * - Lock distribuído SET NX PX para deduplicar requisições simultâneas em voo
- * - Hash SHA-256 de JSON canônico (insensível à ordem de chaves)
+ * Store de Idempotência com coordenação rápida em Redis (ownerToken único + Lua DEL)
+ * e persistência durável opcional em PostgreSQL (`durableFallback`) (P0.3).
  */
 export class RedisIdempotencyStore implements IdempotencyBackend {
   readonly #redis: Redis;
+  readonly #durableFallback?: IdempotencyBackend;
   readonly #ttlMs: number;
   readonly #lockTtlMs: number;
   readonly #prefix: string;
 
   constructor(
     redis: Redis,
-    options?: { ttlMs?: number; lockTtlMs?: number; prefix?: string },
+    options?: {
+      ttlMs?: number;
+      lockTtlMs?: number;
+      prefix?: string;
+      durableFallback?: IdempotencyBackend;
+    },
   ) {
     this.#redis = redis;
+    this.#durableFallback = options?.durableFallback;
     this.#ttlMs = options?.ttlMs ?? 10 * 60 * 1000;
     this.#lockTtlMs = options?.lockTtlMs ?? 30_000;
     this.#prefix = options?.prefix ?? "bilheteria";
@@ -217,7 +225,7 @@ export class RedisIdempotencyStore implements IdempotencyBackend {
     const resKey = this.#resKey(key);
     const lockKey = this.#lockKey(key);
 
-    // 1. Verifica se resposta já foi concluída
+    // 1. Fast-path: cache em Redis
     const cached = await this.#redis.get(resKey);
     if (cached) {
       const parsed = JSON.parse(cached) as StoredIdempotentResponse;
@@ -227,14 +235,15 @@ export class RedisIdempotencyStore implements IdempotencyBackend {
       return { status: parsed.status, body: parsed.body as T, replayed: true };
     }
 
-    // 2. Tenta adquirir lock distribuído em voo (SET NX PX)
-    const acquired = await this.#redis.set(lockKey, payloadHash, "PX", this.#lockTtlMs, "NX");
+    // 2. Lock distribuído com ownerToken único (nunca apaga lock de outra requisição)
+    const ownerToken = `${randomUUID()}::${payloadHash}`;
+    const acquired = await this.#redis.set(lockKey, ownerToken, "PX", this.#lockTtlMs, "NX");
     if (acquired !== "OK") {
-      const lockHash = await this.#redis.get(lockKey);
+      const lockVal = await this.#redis.get(lockKey);
+      const lockHash = lockVal?.split("::")[1];
       if (lockHash && lockHash !== payloadHash) {
         throw new IdempotencyConflictErro();
       }
-      // Aguarda a réplica detentora do lock persistir a resposta
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         const done = await this.#redis.get(resKey);
@@ -251,16 +260,19 @@ export class RedisIdempotencyStore implements IdempotencyBackend {
     }
 
     try {
-      const result = await operation();
+      const result = this.#durableFallback
+        ? await this.#durableFallback.execute(key, payload, operation)
+        : { ...(await operation()), replayed: false };
+
       const record: StoredIdempotentResponse = {
         payloadHash,
         status: result.status,
         body: result.body,
       };
       await this.#redis.set(resKey, JSON.stringify(record), "PX", this.#ttlMs);
-      return { ...result, replayed: false };
+      return result;
     } finally {
-      await this.#redis.del(lockKey);
+      await this.#redis.eval(RELEASE_IDEM_LOCK_LUA, 1, lockKey, ownerToken);
     }
   }
 }

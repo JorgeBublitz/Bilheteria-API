@@ -6,13 +6,24 @@ const REDACTED_KEYS = new Set([
   "set-cookie",
   "x-ops-key",
   "password",
+  "token",
+  "secret",
+  "apikey",
+  "api_key",
 ]);
 
-function sanitize(meta?: Record<string, unknown>): Record<string, unknown> {
-  if (!meta) return {};
+function sanitizeValue(value: unknown, depth = 0): unknown {
+  if (depth > 5 || value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeValue(item, depth + 1));
+  }
   const clean: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(meta)) {
-    clean[key] = REDACTED_KEYS.has(key.toLowerCase()) ? "[REDACTED]" : value;
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    clean[key] = REDACTED_KEYS.has(key.toLowerCase())
+      ? "[REDACTED]"
+      : sanitizeValue(val, depth + 1);
   }
   return clean;
 }
@@ -23,7 +34,7 @@ function writeLog(level: LogLevel, msg: string, meta?: Record<string, unknown>):
     ts: new Date().toISOString(),
     level,
     msg,
-    ...sanitize(meta),
+    ...(meta ? (sanitizeValue(meta) as Record<string, unknown>) : {}),
   };
   const line = JSON.stringify(entry);
   if (level === "error") {

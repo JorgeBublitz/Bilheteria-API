@@ -42,10 +42,14 @@ export interface OutboxBackend {
 export interface BilheteriaBackend {
   readonly mode: "in-memory" | "distributed";
   listarEventos(): Promise<EventoInfo[]> | EventoInfo[];
-  reservar(pedido: Pedido): Promise<Comprovante>;
+  reservar(pedido: Pedido, options?: { holdId?: string }): Promise<Comprovante>;
   /**
    * Quando true, reservar() já grava o evento na tabela outbox dentro da mesma
    * transação ACID do banco, dispensando outbox.enqueue() separado.
    */
   readonly writesOutboxAtomically?: boolean;
+  /**
+   * Quando true, seat_claims no banco já decide compra x hold atomicamente.
+   */
+  readonly enforcesSeatClaimsInDb?: boolean;
 }

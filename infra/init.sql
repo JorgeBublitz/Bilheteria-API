@@ -9,10 +9,31 @@ CREATE TABLE IF NOT EXISTS reservas (
   id SERIAL PRIMARY KEY,
   evento_id INTEGER NOT NULL REFERENCES eventos(id),
   total NUMERIC(10, 2) NOT NULL CHECK (total >= 0),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  status TEXT NOT NULL DEFAULT 'PENDING_PAYMENT'
+    CHECK (status IN ('PENDING_PAYMENT', 'CONFIRMED', 'FAILED')),
+  payment_key TEXT UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Invariante de integridade no banco: impede overselling mesmo sob N réplicas concorrentes.
+-- Fonte única de verdade do inventário de assentos (P0.1 & P0.2):
+-- Decide atomicamente qualquer corrida entre compra x compra, hold x hold e compra x hold.
+CREATE TABLE IF NOT EXISTS seat_claims (
+  evento_id INTEGER NOT NULL REFERENCES eventos(id),
+  poltrona INTEGER NOT NULL CHECK (poltrona > 0),
+  status TEXT NOT NULL CHECK (status IN ('HELD', 'PENDING_PAYMENT', 'SOLD')),
+  hold_id TEXT,
+  reserva_id INTEGER REFERENCES reservas(id) ON DELETE SET NULL,
+  hold_payload JSONB,
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (evento_id, poltrona)
+);
+
+CREATE INDEX IF NOT EXISTS idx_seat_claims_hold_id ON seat_claims (hold_id) WHERE hold_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_seat_claims_expires ON seat_claims (expires_at) WHERE status = 'HELD';
+
 CREATE TABLE IF NOT EXISTS reserva_ingressos (
   id SERIAL PRIMARY KEY,
   reserva_id INTEGER NOT NULL REFERENCES reservas(id) ON DELETE CASCADE,
@@ -24,6 +45,21 @@ CREATE TABLE IF NOT EXISTS reserva_ingressos (
   UNIQUE (evento_id, poltrona)
 );
 
+-- Persistência durável de idempotência no PostgreSQL (P0.3)
+CREATE TABLE IF NOT EXISTS idempotency_records (
+  scope TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PROCESSING', 'COMPLETED', 'FAILED')),
+  response_status INTEGER,
+  response_body JSONB,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (scope, idempotency_key)
+);
+
+-- Transactional Outbox com lease (locked_by / locked_until) para reclaim após crash (P1.4)
 CREATE TABLE IF NOT EXISTS outbox_events (
   id TEXT PRIMARY KEY,
   type TEXT NOT NULL,
@@ -33,11 +69,20 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   attempts INTEGER NOT NULL DEFAULT 0,
   max_retries INTEGER NOT NULL DEFAULT 3,
   last_error TEXT,
+  locked_by TEXT,
+  locked_until TIMESTAMPTZ,
   next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   processed_at TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_outbox_pending
-  ON outbox_events (status, next_attempt_at, created_at)
-  WHERE status = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_outbox_claimable
+  ON outbox_events (status, next_attempt_at, locked_until, created_at)
+  WHERE status IN ('PENDING', 'PROCESSING');
+
+-- Inbox idempotente para consumidores at-least-once (P1.5)
+CREATE TABLE IF NOT EXISTS inbox_events (
+  event_id TEXT PRIMARY KEY,
+  consumer TEXT NOT NULL,
+  processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
