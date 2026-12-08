@@ -75,6 +75,14 @@ export class RabbitMQBroker {
     return this.#channel;
   }
 
+  /** Verifica conectividade ativa com o broker RabbitMQ (usado em /health/ready). */
+  async ping(): Promise<void> {
+    if (!this.#channel) {
+      throw new Error("RabbitMQ channel não conectado");
+    }
+    await this.#channel.checkQueue(QUEUE_RESERVAS);
+  }
+
   async close(): Promise<void> {
     if (this.#channel) {
       await this.#channel.close();

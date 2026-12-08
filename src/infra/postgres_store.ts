@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool, type PoolClient } from "pg";
@@ -52,21 +52,61 @@ export interface EventoSeed {
   capacidade: number;
 }
 
+const MIGRATION_ADVISORY_LOCK_KEY = 884210;
+
 export async function runPostgresMigrations(
   pool: Pool,
   seeds: EventoSeed[] = [],
 ): Promise<void> {
-  const sqlPath = path.resolve(__dirname, "../../infra/init.sql");
-  const ddl = await readFile(sqlPath, "utf8");
-  await pool.query(ddl);
+  const client = await pool.connect();
+  try {
+    // Advisory lock impede corrida de migração quando múltiplas réplicas sobem juntas
+    await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_ADVISORY_LOCK_KEY]);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version TEXT PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
 
-  for (const ev of seeds) {
-    await pool.query(
-      `INSERT INTO eventos (id, nome, preco, capacidade)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (id) DO NOTHING`,
-      [ev.id, ev.nome, ev.preco, ev.capacidade],
-    );
+    const migrationsDir = path.resolve(__dirname, "../../infra/migrations");
+    const files = (await readdir(migrationsDir))
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
+
+    for (const file of files) {
+      const already = await client.query(
+        "SELECT 1 FROM schema_migrations WHERE version = $1",
+        [file],
+      );
+      if (already.rows.length > 0) continue;
+
+      const ddl = await readFile(path.join(migrationsDir, file), "utf8");
+      await client.query("BEGIN");
+      try {
+        await client.query(ddl);
+        await client.query(
+          "INSERT INTO schema_migrations (version) VALUES ($1)",
+          [file],
+        );
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      }
+    }
+
+    for (const ev of seeds) {
+      await client.query(
+        `INSERT INTO eventos (id, nome, preco, capacidade)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (id) DO NOTHING`,
+        [ev.id, ev.nome, ev.preco, ev.capacidade],
+      );
+    }
+  } finally {
+    await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => {});
+    client.release();
   }
 }
 
@@ -333,13 +373,16 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
   }
 
   /**
-   * Job de reconciliação da Saga (Etapas 5 e 6):
-   * Consulta o gateway para reservas em PAYMENT_UNKNOWN (timeout) e converge o estado:
-   * - APPROVED e dentro do prazo -> CONFIRMED / SOLD + Outbox
-   * - APPROVED mas reserva expirada -> COMPENSATION_PENDING -> refund() idempotente -> REFUNDED + libera assentos
-   * - DECLINED -> PAYMENT_FAILED + libera assentos
+   * Reconciliação periódica da Saga com lease e `FOR UPDATE SKIP LOCKED` (P0):
+   * - Recupera `PAYMENT_UNKNOWN` (timeout HTTP)
+   * - Recupera `PENDING_PAYMENT` abandonado (crash da API antes de concluir pagamento)
+   * - Recupera `COMPENSATION_PENDING` (crash durante refund)
    */
-  async reconcileUnknownPayments(): Promise<{
+  async reconcileUnknownPayments(options?: {
+    workerId?: string;
+    leaseMs?: number;
+    pendingStaleMs?: number;
+  }): Promise<{
     confirmed: number;
     refunded: number;
     failed: number;
@@ -348,25 +391,98 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
     let refunded = 0;
     let failed = 0;
 
-    const { rows } = await this.#pool.query<{
+    const workerId = options?.workerId ?? `reconciler_${randomUUID()}`;
+    const leaseMs = options?.leaseMs ?? 30_000;
+    const pendingStaleMs = options?.pendingStaleMs ?? 60_000;
+
+    // Claim atômico com lease para evitar que 2 workers reconciliem a mesma reserva
+    const claimClient = await this.#pool.connect();
+    let rows: Array<{
       id: number;
       evento_id: number;
       total: string;
+      status: string;
       payment_key: string;
       pending_ingressos: Ingresso[];
       expired: boolean;
-    }>(`
-      SELECT id, evento_id, total, payment_key, pending_ingressos,
-             (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired
-      FROM reservas
-      WHERE status = 'PAYMENT_UNKNOWN'
-      ORDER BY created_at ASC
-      LIMIT 50
-    `);
+    }> = [];
+    try {
+      await claimClient.query("BEGIN");
+      const res = await claimClient.query<{
+        id: number;
+        evento_id: number;
+        total: string;
+        status: string;
+        payment_key: string;
+        pending_ingressos: Ingresso[];
+        expired: boolean;
+      }>(
+        `WITH target AS (
+           SELECT id
+           FROM reservas
+           WHERE (reconcile_locked_until IS NULL OR reconcile_locked_until <= NOW())
+             AND (
+               status IN ('PAYMENT_UNKNOWN', 'COMPENSATION_PENDING')
+               OR (status = 'PENDING_PAYMENT' AND updated_at <= NOW() - ($3 || ' milliseconds')::interval)
+             )
+           ORDER BY created_at ASC
+           FOR UPDATE SKIP LOCKED
+           LIMIT 50
+         )
+         UPDATE reservas r
+         SET reconcile_locked_by = $1,
+             reconcile_locked_until = NOW() + ($2 || ' milliseconds')::interval
+         FROM target t
+         WHERE r.id = t.id
+         RETURNING r.id, r.evento_id, r.total, r.status, r.payment_key, r.pending_ingressos,
+                   (r.expires_at IS NOT NULL AND r.expires_at <= NOW()) AS expired`,
+        [workerId, String(leaseMs), String(pendingStaleMs)],
+      );
+      await claimClient.query("COMMIT");
+      rows = res.rows;
+    } catch (err) {
+      await claimClient.query("ROLLBACK");
+      throw err;
+    } finally {
+      claimClient.release();
+    }
 
     for (const row of rows) {
+      // Caso 1: Recuperação de COMPENSATION_PENDING (crash no meio do estorno)
+      if (row.status === "COMPENSATION_PENDING") {
+        await this.#gateway.refund(row.payment_key);
+        const compClient = await this.#pool.connect();
+        try {
+          await compClient.query("BEGIN");
+          const upd = await compClient.query(
+            `UPDATE reservas
+             SET status = 'REFUNDED', reconcile_locked_by = NULL, reconcile_locked_until = NULL, updated_at = NOW()
+             WHERE id = $1 AND reconcile_locked_by = $2`,
+            [row.id, workerId],
+          );
+          if ((upd.rowCount ?? 0) > 0) {
+            await compClient.query(
+              "DELETE FROM seat_claims WHERE reserva_id = $1 AND status = 'PENDING_PAYMENT'",
+              [row.id],
+            );
+            refunded++;
+          }
+          await compClient.query("COMMIT");
+        } finally {
+          compClient.release();
+        }
+        continue;
+      }
+
+      // Caso 2: PAYMENT_UNKNOWN ou PENDING_PAYMENT abandonado -> consulta gateway
       const gwStatus = await this.#gateway.getStatus(row.payment_key);
-      if (gwStatus === "PENDING") continue;
+      if (gwStatus === "PENDING") {
+        await this.#pool.query(
+          "UPDATE reservas SET reconcile_locked_by = NULL, reconcile_locked_until = NULL WHERE id = $1 AND reconcile_locked_by = $2",
+          [row.id, workerId],
+        );
+        continue;
+      }
 
       if (gwStatus === "APPROVED" && !row.expired) {
         await this.#finalizeConfirmedReservation(
@@ -376,46 +492,58 @@ export class PostgresBilheteriaStore implements BilheteriaBackend {
           row.payment_key,
           row.pending_ingressos ?? [],
         );
+        await this.#pool.query(
+          "UPDATE reservas SET reconcile_locked_by = NULL, reconcile_locked_until = NULL WHERE id = $1 AND reconcile_locked_by = $2",
+          [row.id, workerId],
+        );
         confirmed++;
       } else if (gwStatus === "APPROVED" && row.expired) {
         await this.#pool.query(
-          "UPDATE reservas SET status = 'COMPENSATION_PENDING', updated_at = NOW() WHERE id = $1",
-          [row.id],
+          "UPDATE reservas SET status = 'COMPENSATION_PENDING', updated_at = NOW() WHERE id = $1 AND reconcile_locked_by = $2",
+          [row.id, workerId],
         );
         await this.#gateway.refund(row.payment_key);
         const compClient = await this.#pool.connect();
         try {
           await compClient.query("BEGIN");
-          await compClient.query(
-            "UPDATE reservas SET status = 'REFUNDED', updated_at = NOW() WHERE id = $1",
-            [row.id],
+          const upd = await compClient.query(
+            `UPDATE reservas
+             SET status = 'REFUNDED', reconcile_locked_by = NULL, reconcile_locked_until = NULL, updated_at = NOW()
+             WHERE id = $1 AND reconcile_locked_by = $2`,
+            [row.id, workerId],
           );
-          await compClient.query(
-            "DELETE FROM seat_claims WHERE reserva_id = $1 AND status = 'PENDING_PAYMENT'",
-            [row.id],
-          );
+          if ((upd.rowCount ?? 0) > 0) {
+            await compClient.query(
+              "DELETE FROM seat_claims WHERE reserva_id = $1 AND status = 'PENDING_PAYMENT'",
+              [row.id],
+            );
+            refunded++;
+          }
           await compClient.query("COMMIT");
         } finally {
           compClient.release();
         }
-        refunded++;
       } else {
         const failClient = await this.#pool.connect();
         try {
           await failClient.query("BEGIN");
-          await failClient.query(
-            "UPDATE reservas SET status = 'PAYMENT_FAILED', updated_at = NOW() WHERE id = $1",
-            [row.id],
+          const upd = await failClient.query(
+            `UPDATE reservas
+             SET status = 'PAYMENT_FAILED', reconcile_locked_by = NULL, reconcile_locked_until = NULL, updated_at = NOW()
+             WHERE id = $1 AND reconcile_locked_by = $2`,
+            [row.id, workerId],
           );
-          await failClient.query(
-            "DELETE FROM seat_claims WHERE reserva_id = $1 AND status = 'PENDING_PAYMENT'",
-            [row.id],
-          );
+          if ((upd.rowCount ?? 0) > 0) {
+            await failClient.query(
+              "DELETE FROM seat_claims WHERE reserva_id = $1 AND status = 'PENDING_PAYMENT'",
+              [row.id],
+            );
+            failed++;
+          }
           await failClient.query("COMMIT");
         } finally {
           failClient.release();
         }
-        failed++;
       }
     }
 

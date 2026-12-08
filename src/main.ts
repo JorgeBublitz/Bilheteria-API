@@ -3,6 +3,7 @@ import { Pool } from "pg";
 import { criarBilheteria } from "./bilheteria.ts";
 import { Evento } from "./dominio.ts";
 import { logger } from "./infra/logger.ts";
+import { PostgresPaymentGateway } from "./infra/payment_gateway.ts";
 import {
   PostgresBilheteriaStore,
   PostgresIdempotencyStore,
@@ -35,7 +36,6 @@ async function bootstrap(): Promise<void> {
     const REDIS_URL = process.env.REDIS_URL;
     const RABBITMQ_URL = process.env.RABBITMQ_URL;
 
-    // Fail-fast explícito (P1.6): nunca faz fallback silencioso para in-memory
     if (!DATABASE_URL || !REDIS_URL || !RABBITMQ_URL) {
       logger.error(
         "APP_MODE=distributed exige DATABASE_URL, REDIS_URL e RABBITMQ_URL definidas",
@@ -50,15 +50,14 @@ async function bootstrap(): Promise<void> {
     await runPostgresMigrations(pool, EVENTOS_SEED);
     await broker.connect();
 
+    const gateway = new PostgresPaymentGateway(pool, pagar);
     const bilheteria = new PostgresBilheteriaStore({
       pool,
-      pagar,
-      limitePagamentoMs: 500,
+      gateway,
+      limitePagamentoMs: Number(process.env.PAYMENT_TIMEOUT_MS ?? 500),
     });
     const outboxStore = new PostgresOutboxStore(pool);
-    // PostgreSQL (`seat_claims`) como fonte única de verdade do inventário (P0.2)
     const seatHoldStore = new PostgresSeatHoldStore(pool);
-    // Redis com owner token + fallback durável em PostgreSQL (`idempotency_records`) (P0.3)
     const durableIdem = new PostgresIdempotencyStore(pool);
     const idempotencyStore = new RedisIdempotencyStore(redis, {
       durableFallback: durableIdem,
@@ -68,11 +67,14 @@ async function bootstrap(): Promise<void> {
       idempotencyStore,
       seatHoldStore,
       outboxStore,
-      autoProcessOutbox: false, // Processamento delegado ao worker dedicado (src/worker.ts)
+      autoProcessOutbox: false,
       outboxHandler: async (event) => broker.publish(event),
       readinessCheck: async () => {
-        await pool.query("SELECT 1");
-        await redis.ping();
+        await Promise.all([
+          pool.query("SELECT 1"),
+          redis.ping(),
+          broker.ping(),
+        ]);
       },
     });
 

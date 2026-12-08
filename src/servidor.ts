@@ -223,6 +223,9 @@ export function criarServidor(
     }
 
     if (!rawIdemKey) {
+      if (bilheteria.mode === "distributed") {
+        throw new DadosInvalidosErro("Header Idempotency-Key é obrigatório em operações financeiras");
+      }
       const comprovante = await executarReservaComOutbox(pedido);
       res.status(201).json(comprovante);
       return;

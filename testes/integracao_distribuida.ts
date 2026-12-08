@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
+import { PostgresPaymentGateway } from "../src/infra/payment_gateway.ts";
 import {
   PostgresBilheteriaStore,
   PostgresIdempotencyStore,
@@ -46,7 +48,7 @@ async function run(): Promise<void> {
     { id: 1, nome: "Festival Distribuído", preco: 100, capacidade: 50 },
   ]);
   await pool.query(
-    "TRUNCATE seat_claims, reserva_ingressos, reservas, idempotency_records, outbox_events, inbox_events RESTART IDENTITY CASCADE",
+    "TRUNCATE seat_claims, reserva_ingressos, reservas, idempotency_records, outbox_events, inbox_events, payment_transactions RESTART IDENTITY CASCADE",
   );
   await redis.flushdb();
   await broker.connect();
@@ -74,8 +76,7 @@ async function run(): Promise<void> {
       autoProcessOutbox: false,
       opsApiKey,
       readinessCheck: async () => {
-        await pool.query("SELECT 1");
-        await redis.ping();
+        await Promise.all([pool.query("SELECT 1"), redis.ping(), broker.ping()]);
       },
     });
   };
@@ -334,7 +335,114 @@ async function run(): Promise<void> {
     assert.ok(metricsText.includes('bilheteria_http_request_duration_ms_bucket{le="50"}'));
     assert.ok(metricsText.includes('bilheteria_http_request_duration_ms_bucket{le="+Inf"}'));
 
-    console.log("✔ Todos os 10 cenários P0+P1 (100x race, seat_claims, Saga reconcile/refund, idempotency lease, outbox lease, Publisher Confirm, Inbox e Histograma) passaram!");
+    // 11. [P1] Idempotency-Key obrigatória em operações financeiras no modo distributed
+    const missingIdem = await fetch(`${r1.baseUrl}/reservas`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        eventoId: 1,
+        ingressos: [{ nome: "Sem Chave", idade: 25, estudante: false, pcd: false, poltrona: 41 }],
+      }),
+    });
+    assert.equal(missingIdem.status, 400, "POST /reservas sem Idempotency-Key deve retornar 400");
+
+    // 12. [P0] Recuperação de PENDING_PAYMENT abandonado e COMPENSATION_PENDING com PostgresPaymentGateway persistente
+    const persistentGw = new PostgresPaymentGateway(pool);
+    await persistentGw.charge("pay_abandoned_42", 10500);
+    await persistentGw.charge("pay_comp_43", 10500);
+
+    const insAbandoned = await pool.query<{ id: number }>(
+      `INSERT INTO reservas (evento_id, total, status, payment_key, pending_ingressos, expires_at, updated_at)
+       VALUES (1, 105, 'PENDING_PAYMENT', 'pay_abandoned_42', $1::jsonb, NOW() + INTERVAL '5 minutes', NOW() - INTERVAL '5 minutes')
+       RETURNING id`,
+      [JSON.stringify([{ nome: "Crash API", poltrona: 42, tipo: "inteira", valor: 100 }])],
+    );
+    await pool.query(
+      "INSERT INTO seat_claims (evento_id, poltrona, status, reserva_id) VALUES (1, 42, 'PENDING_PAYMENT', $1)",
+      [insAbandoned.rows[0].id],
+    );
+
+    const insComp = await pool.query<{ id: number }>(
+      `INSERT INTO reservas (evento_id, total, status, payment_key, pending_ingressos, expires_at)
+       VALUES (1, 105, 'COMPENSATION_PENDING', 'pay_comp_43', $1::jsonb, NOW() - INTERVAL '1 minute')
+       RETURNING id`,
+      [JSON.stringify([{ nome: "Crash Refund", poltrona: 43, tipo: "inteira", valor: 100 }])],
+    );
+    await pool.query(
+      "INSERT INTO seat_claims (evento_id, poltrona, status, reserva_id) VALUES (1, 43, 'PENDING_PAYMENT', $1)",
+      [insComp.rows[0].id],
+    );
+
+    const reconcilerA = new PostgresBilheteriaStore({ pool, gateway: persistentGw, limitePagamentoMs: 500 });
+    const reconcilerB = new PostgresBilheteriaStore({ pool, gateway: persistentGw, limitePagamentoMs: 500 });
+    const [recA, recB] = await Promise.all([
+      reconcilerA.reconcileUnknownPayments({ workerId: "rec-A", pendingStaleMs: 60_000 }),
+      reconcilerB.reconcileUnknownPayments({ workerId: "rec-B", pendingStaleMs: 60_000 }),
+    ]);
+    assert.equal(recA.confirmed + recB.confirmed, 1, "PENDING_PAYMENT abandonado mas aprovado deve ser confirmado");
+    assert.equal(recA.refunded + recB.refunded, 1, "COMPENSATION_PENDING deve concluir refund e virar REFUNDED");
+    assert.equal(await persistentGw.getStatus("pay_comp_43"), "REFUNDED");
+
+    // 13. [P2] Concorrência real entre 2 processos Node.js independentes (spawn src/main.ts)
+    const spawnReplica = (port: number): ChildProcess =>
+      spawn(process.execPath, ["--import", "tsx", "src/main.ts"], {
+        env: {
+          ...process.env,
+          APP_MODE: "distributed",
+          PORT: String(port),
+          DATABASE_URL,
+          REDIS_URL,
+          RABBITMQ_URL,
+          PAYMENT_LATENCY_MS: "20",
+          PAYMENT_FAIL_RATE: "0",
+        },
+        stdio: "ignore",
+      });
+
+    const waitReady = async (port: number) => {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${port}/health/ready`);
+          if (r.status === 200) return;
+        } catch {
+          // aguarda processo subir
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      throw new Error(`Replica na porta ${port} não ficou ready a tempo`);
+    };
+
+    const proc1 = spawnReplica(4101);
+    const proc2 = spawnReplica(4102);
+    try {
+      await Promise.all([waitReady(4101), waitReady(4102)]);
+      const multiProcRace = await Promise.all(
+        Array.from({ length: 20 }, (_, i) => {
+          const port = i % 2 === 0 ? 4101 : 4102;
+          return fetch(`http://127.0.0.1:${port}/reservas`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "idempotency-key": `multiproc-seat45-${i}`,
+            },
+            body: JSON.stringify({
+              eventoId: 1,
+              ingressos: [{ nome: `User ${i}`, idade: 24, estudante: false, pcd: false, poltrona: 45 }],
+            }),
+          });
+        }),
+      );
+      const mpWinners = multiProcRace.filter((r) => r.status === 201);
+      const mpConflicts = multiProcRace.filter((r) => r.status === 409);
+      assert.equal(mpWinners.length, 1, "Apenas 1 requisição entre os 2 processos independentes pode vencer a poltrona 45");
+      assert.equal(mpConflicts.length, 19, "As outras 19 devem receber 409 Conflict");
+    } finally {
+      proc1.kill("SIGTERM");
+      proc2.kill("SIGTERM");
+    }
+
+    console.log("✔ Todos os 13 cenários P0+P1+P2 (incluindo 2 processos Node independentes, PENDING_PAYMENT/COMPENSATION_PENDING e gateway persistente) passaram!");
   } finally {
     r1.server.close();
     r2.server.close();
