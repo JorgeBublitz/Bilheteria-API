@@ -41,6 +41,14 @@
 
 ---
 
+## Demonstração em Ação
+
+<p align="center">
+  <img src="./assets/demo.gif" alt="Demonstração em Terminal — Seat Hold, Idempotency-Key e Métricas Prometheus" width="85%" />
+</p>
+
+---
+
 ## Visão Geral
 
 A **Bilheteria-API** evoluiu de uma API de reserva concorrente para um **Distributed Ticketing Engine** projetado para resolver os problemas reais de vendas de ingressos em alta concorrência (*flash sales*): **zero overselling**, **zero cobranças duplicadas**, **expiração automática de reservas temporárias**, **processamento assíncrono resiliente com DLQ** e **observabilidade pronta para Prometheus & Grafana**.
