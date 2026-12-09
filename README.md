@@ -31,6 +31,16 @@
 
 ---
 
+## Case em 5 frases
+
+1. **Problema:** Vendas de ingressos em pico (*flash sales*) quebram facilmente com *overselling*, retentativas de pagamento duplicadas e perda de eventos assíncronos.
+2. **Solução:** Construí um motor distribuído em TypeScript + Express 5 com `Idempotency-Key` concorrente, `SeatHold` com TTL em Lua/Redis, constraint `UNIQUE` no PostgreSQL 17 e *Transactional Outbox* com worker RabbitMQ + DLQ.
+3. **Decisão-chave:** Separei contratos em `src/engine/contracts.ts` para rodar o mesmo domínio tanto em modo `in-memory` quanto em `distributed` (PostgreSQL + Redis + RabbitMQ), documentada em [docs/decisoes/](./docs/decisoes/).
+4. **Prova real de qualidade:** CI verde no GitHub Actions executando 16 testes unitários, 5 cenários distribuídos e **7 testes de integração contra Postgres 17, Redis 7 e RabbitMQ 3**, além de script de carga `k6` (`load-tests/k6-reservations.js`) e métricas Prometheus.
+5. **Próximo passo natural:** Evoluir para particionamento por evento/setor em multi-região mantendo a mesma semântica de idempotência e outbox.
+
+---
+
 ## Visão Geral
 
 A **Bilheteria-API** evoluiu de uma API de reserva concorrente para um **Distributed Ticketing Engine** projetado para resolver os problemas reais de vendas de ingressos em alta concorrência (*flash sales*): **zero overselling**, **zero cobranças duplicadas**, **expiração automática de reservas temporárias**, **processamento assíncrono resiliente com DLQ** e **observabilidade pronta para Prometheus & Grafana**.
@@ -131,6 +141,13 @@ npm run test:distributed  # Suíte distribuída: Idempotência 50x, Hold TTL, Ou
 npm run bench             # Benchmark de concorrência local
 k6 run load-tests/k6-reservations.js  # Teste de carga flash-sale (100 VUs / 200 iterações)
 ```
+
+---
+
+## Decisões de Arquitetura (ADRs)
+
+- [ADR 0001 — Adapters intercambiáveis (`in-memory` vs `distributed`)](./docs/decisoes/0001-adapters-in-memory-e-distribuido.md)
+- [ADR 0002 — Idempotência com Canonical JSON SHA-256 e Transactional Outbox + DLQ](./docs/decisoes/0002-idempotencia-canonicahash-e-outbox.md)
 
 ---
 
